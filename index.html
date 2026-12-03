@@ -6,16 +6,14 @@
   <style>
     html, body { margin: 0; height: 100%; background: #0b0e1a; overflow: hidden; font-family: monospace; }
     canvas { display: block; }
-    #ui {
-      position: fixed; top: 10px; left: 10px; z-index: 2;
-      color: #cdd6f4; user-select: none;
-    }
+    #ui { position: fixed; top: 10px; left: 10px; z-index: 2; color: #cdd6f4; user-select: none; }
     button, select {
       background: #1e2745; color: #cdd6f4; border: 1px solid #3b4a80;
       border-radius: 6px; padding: 4px 10px; margin: 2px; cursor: pointer;
       font-family: monospace;
     }
     button:hover { background: #2c3a66; }
+    button.active { background: #6b2c3a; border-color: #a04a60; }
     #hint { font-size: 12px; opacity: .7; margin-top: 6px; }
   </style>
 </head>
@@ -25,6 +23,7 @@
     <button id="pause">⏸</button>
     <button id="slow">×0.2</button>
     <button id="fast">×10</button>
+    <button id="explode">💥 Взрыв: выкл</button>
     <button id="clear">Очистить</button>
     <select id="massSel">
       <option value="cloud">Облако частиц</option>
@@ -35,6 +34,7 @@
     </select>
     <div id="hint">
       ЛКМ: тяни → запуск тела. ПКМ по телу: масса и радиус.<br>
+      💥 Взрыв: вкл/выкл режим, затем клик по телу — детонация.<br>
       Средняя кнопка или пробел+ЛКМ: сдвиг камеры. Колесо: зум.
     </div>
   </div>
@@ -49,6 +49,8 @@ const MERGE_FACTOR = 0.9;
 const BREAK_THRESHOLD = 150;
 const MIN_SHATTER_MASS = 1000;   // ниже — только слияние, чтобы не дробить в бесконечность
 const CLOUD_SOLIDIFY_MASS = 300; // облако тяжелее — становится обычным телом
+const CLOUD_EVAPORATION = 15;    // масса/сек: облако испаряется
+const ROCHE_FACTOR = 2.2;        // радиус зоны приливного отрыва (в радиусах массивного тела)
 const DT = 1 / 60;
 
 let bodies = [];
@@ -58,6 +60,7 @@ let timeScale = 1;
 let zoom = 1, camX = 0, camY = 0;
 let drag = null;
 let pan = null;
+let explodeMode = false;
 
 // ---------- Тело ----------
 class Body {
@@ -74,13 +77,14 @@ class Body {
     this.trail = [];
     this.dead = false;
     this.ax = 0; this.ay = 0;
-    // точечная структура облака (генерируется один раз, чтобы не мерцало)
+    // точечная структура облака (генерируется один раз, чтобы не мерцало;
+    // альфа тоже фиксированная — заодно убрал мерцание прозрачности)
     this.speckles = [];
     if (this.isCloud) {
       for (let i = 0; i < 32; i++) {
         const a = Math.random() * Math.PI * 2;
         const rr = Math.sqrt(Math.random());
-        this.speckles.push([Math.cos(a) * rr, Math.sin(a) * rr]);
+        this.speckles.push([Math.cos(a) * rr, Math.sin(a) * rr, 0.4 + Math.random() * 0.4]);
       }
     }
   }
@@ -99,7 +103,6 @@ class Body {
     return '#5eb4ff';
   }
 
-  // масса меняется — радиус подстраивается так, чтобы плотность сохранилась
   setMass(m) {
     const d = this.density;
     this.mass = Math.max(1, m);
@@ -107,7 +110,6 @@ class Body {
     this.color = this.getColor();
   }
 
-  // радиус меняется — меняется плотность
   setRadius(r) {
     this.radius = Math.max(3, r);
     this.color = this.getColor();
@@ -127,7 +129,6 @@ function seedScene() {
   for (let i = 0; i < n; i++) {
     const r = 220 + i * 130;
     const angle = (i / n) * Math.PI * 2;
-    // круговая орбитальная скорость: v = sqrt(G*M/r)
     const v = Math.sqrt(G * sun.mass / r);
     bodies.push(new Body(
       Math.cos(angle) * r, Math.sin(angle) * r,
@@ -164,14 +165,68 @@ function step(dt) {
     b.vy += b.ay * dt;
     b.x += b.vx * dt;
     b.y += b.vy * dt;
+    // облако постепенно испаряется и в конце растворяется совсем
+    if (b.isCloud) {
+      b.mass -= CLOUD_EVAPORATION * dt;
+      if (b.mass < 5) {
+        b.dead = true;
+        spawnCloud(b.x, b.y, b.color, 8);
+        continue;
+      }
+    }
     b.trail.push(b.x, b.y);
     if (b.trail.length > 400) b.trail.splice(0, 2);
   }
+  handleTidal(dt);
   handleCollisions();
-  bodies = bodies.filter(b => !b.dead);   // убираем «призраков»
+  bodies = bodies.filter(b => !b.dead);
   stepParticles(dt);
 }
 
+// ---------- Приливный отрыв (упрощённый предел Роша) ----------
+// Низкоплотное тело в зоне массивного соседа постепенно теряет вещество:
+// кусочки отрываются и тянутся вбок, образуя хвосты и кольца обломков.
+function handleTidal(dt) {
+  for (let i = 0; i < bodies.length; i++) {
+    const a = bodies[i];
+    if (a.dead) continue;
+    for (let j = 0; j < bodies.length; j++) {
+      if (i === j) continue;
+      const b = bodies[j];
+      if (b.dead) continue;
+      if (b.mass <= a.mass * 8) continue;      // сосед должен сильно массивнее
+      const d = Math.hypot(b.x - a.x, b.y - a.y);
+      if (d >= b.radius * ROCHE_FACTOR) continue;                 // вне зоны Роша
+      if (d < (a.radius + b.radius) * MERGE_FACTOR) continue;     // это уже для слияния
+      shed(a, b, d, dt);
+      break;
+    }
+  }
+}
+
+function shed(a, big, d, dt) {
+  // чем ниже плотность, тем охотнее тело рассыпается
+  const rate = Math.min(0.5, 0.004 / Math.max(0.002, a.density));
+  if (Math.random() > rate) return;                 // естественный темп, без спама телами
+  const chunk = Math.max(5, a.mass * dt * 2);
+  if (chunk >= a.mass * 0.9) { a.dead = true; spawnCloud(a.x, a.y, a.color, 10); return; }
+  a.mass -= chunk;
+
+  const dirx = (a.x - big.x) / d, diry = (a.y - big.y) / d;
+  // кусочек получает близкую к орбитальной скорость — получается кольцо
+  const vOrb = Math.sqrt(G * big.mass / d) * (0.6 + Math.random() * 0.5);
+  const tx = -diry, ty = dirx;                      // касательная к направлению на соседа
+  bodies.push(new Body(
+    a.x + dirx * a.radius * 0.5,
+    a.y + diry * a.radius * 0.5,
+    a.vx + tx * vOrb, a.vy + ty * vOrb,
+    chunk, a.temp,
+    { isCloud: a.isCloud, radius: Math.max(3, Math.cbrt(chunk) * 1.6 * (a.isCloud ? 3 : 1)) }
+  ));
+  spawnCloud(a.x, a.y, a.color, 4);
+}
+
+// ---------- Столкновения ----------
 function handleCollisions() {
   let changed = true;
   while (changed) {
@@ -195,7 +250,7 @@ function handleCollisions() {
           merge(a, b);
         }
         changed = true;
-        break outer;   // список изменился — начинаем проход заново
+        break outer;
       }
     }
   }
@@ -209,11 +264,9 @@ function merge(a, b) {
   big.vy = (a.vy * a.mass + b.vy * b.mass) / m;
   big.x = (a.x * a.mass + b.x * b.mass) / m;
   big.y = (a.y * a.mass + b.y * b.mass) / m;
-  // объёмы складываются, плотность пересчитывается сама
   big.radius = Math.max(3, Math.cbrt(a.radius ** 3 + b.radius ** 3));
   big.mass = m;
-  big.setTemp((a.temp * a.mass + b.temp * b.mass) / m + 200); // удар греет
-  // облако, набрав массу, сгущается в обычное тело
+  big.setTemp((a.temp * a.mass + b.temp * b.mass) / m + 200);
   if (big.isCloud && big.mass >= CLOUD_SOLIDIFY_MASS) big.isCloud = false;
   big.color = big.getColor();
   spawnCloud(big.x, big.y, small.color, 14);
@@ -226,7 +279,6 @@ function shatter(body) {
   for (let i = 0; i < pieces; i++) {
     const angle = (i / pieces) * Math.PI * 2 + Math.random() * 0.4;
     const speed = BREAK_THRESHOLD * 0.7 + Math.random() * 60;
-    // сдвиг от центра, чтобы осколки не рождались внутри друг друга
     const off = Math.cbrt(body.mass / pieces) * 1.6;
     bodies.push(new Body(
       body.x + Math.cos(angle) * off,
@@ -237,6 +289,37 @@ function shatter(body) {
     ));
   }
   spawnCloud(body.x, body.y, '#ff9a5e', 40);
+}
+
+// ---------- Намеренный взрыв ----------
+// Детонация: осколки получают смесь разлётной и орбитальной скорости.
+// У крупных тел часть осколков остаётся на орбите — образуется дебрис-диск.
+function explode(body) {
+  body.dead = true;
+  const supernova = body.mass >= 100000;
+  const pieces = supernova ? 24 : Math.max(6, Math.min(16, Math.round(Math.cbrt(body.mass) / 2)));
+
+  for (let i = 0; i < pieces; i++) {
+    const angle = (i / pieces) * Math.PI * 2 + Math.random() * 0.4;
+    const off = Math.cbrt(body.mass / pieces) * 1.6 + body.radius * 0.5;
+    const dist = off + body.radius;
+    const vEsc = Math.sqrt(2 * G * body.mass / dist);
+    const vOrb = Math.sqrt(G * body.mass / dist);
+    // половина осколков — на орбиту (кольцо), половина — в разлёт
+    const speed = (i % 2 === 0)
+      ? vOrb * (0.85 + Math.random() * 0.3)
+      : vEsc * (0.4 + Math.random() * 0.9);
+    const dirx = Math.cos(angle), diry = Math.sin(angle);
+    const tx = -diry, ty = dirx;
+    const vs = speed;
+    bodies.push(new Body(
+      body.x + dirx * off, body.y + diry * off,
+      body.vx + dirx * vs * 0.6 + tx * vs * 0.8,
+      body.vy + diry * vs * 0.6 + ty * vs * 0.8,
+      body.mass / pieces, Math.min(9000, body.temp + 2500)
+    ));
+  }
+  spawnCloud(body.x, body.y, supernova ? '#ffe9a0' : '#ff9a5e', supernova ? 120 : 60);
 }
 
 // ---------- Частицы-брызги (косметика) ----------
@@ -292,7 +375,6 @@ function draw() {
     ctx.fillRect((i * 971) % canvas.width, (i * 613) % canvas.height, 1, 1);
   }
 
-  // Брызги
   for (const p of particles) {
     const [sx, sy] = worldToScreen(p.x, p.y);
     ctx.globalAlpha = Math.max(0, p.life) * 0.6;
@@ -303,7 +385,6 @@ function draw() {
   }
   ctx.globalAlpha = 1;
 
-  // Следы
   for (const b of bodies) {
     if (b.dead) continue;
     if (b.trail.length > 4) {
@@ -320,13 +401,11 @@ function draw() {
     }
   }
 
-  // Тела
   for (const b of bodies) {
     if (b.dead) continue;
     const [sx, sy] = worldToScreen(b.x, b.y);
     const r = Math.max(2, b.radius * zoom);
 
-    // ореол: у облака слабее
     const glow = ctx.createRadialGradient(sx, sy, r * 0.5, sx, sy, r * 3);
     glow.addColorStop(0, b.color + (b.isCloud ? '22' : '44'));
     glow.addColorStop(1, 'transparent');
@@ -336,10 +415,9 @@ function draw() {
     ctx.fill();
 
     if (b.isCloud) {
-      // россыпь мелких частиц вместо сплошного шара
       ctx.fillStyle = b.color;
-      for (const [ux, uy] of b.speckles) {
-        ctx.globalAlpha = 0.4 + 0.4 * Math.random();
+      for (const [ux, uy, ua] of b.speckles) {
+        ctx.globalAlpha = ua;
         ctx.beginPath();
         ctx.arc(sx + ux * r * 1.15, sy + uy * r * 1.15, Math.max(1, 1.4 * zoom), 0, Math.PI * 2);
         ctx.fill();
@@ -352,14 +430,21 @@ function draw() {
       ctx.fill();
     }
 
-    // подпись: масса, температура, радиус, плотность
+    // подсветим цель в режиме взрыва
+    if (explodeMode) {
+      ctx.strokeStyle = 'rgba(255,120,90,0.8)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r + 6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
     ctx.fillStyle = 'rgba(205,214,244,0.7)';
     ctx.font = '11px monospace';
     ctx.fillText(`m=${Math.round(b.mass)} T=${Math.round(b.temp)}`, sx + r + 4, sy - r);
     ctx.fillText(`R=${b.radius.toFixed(1)} ρ=${b.density.toFixed(3)}`, sx + r + 4, sy - r + 13);
   }
 
-  // Линия прицеливания
   if (drag) {
     const [sx, sy] = worldToScreen(drag.wx, drag.wy);
     ctx.strokeStyle = '#cdd6f4';
@@ -373,6 +458,16 @@ function draw() {
 }
 
 // ---------- Управление ----------
+function findBodyAt(wx, wy) {
+  let closest = null, minD = Infinity;
+  for (const b of bodies) {
+    if (b.dead) continue;
+    const d = Math.hypot(b.x - wx, b.y - wy);
+    if (d < minD && d < Math.max(b.radius * 2, 20 / zoom)) { minD = d; closest = b; }
+  }
+  return closest;
+}
+
 canvas.addEventListener('mousedown', e => {
   if (e.button === 2) { drag = null; return; }
   if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
@@ -381,11 +476,15 @@ canvas.addEventListener('mousedown', e => {
   }
   if (e.button === 0) {
     const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+    if (explodeMode) {
+      const target = findBodyAt(wx, wy);
+      if (target) explode(target);
+      return;
+    }
     drag = { wx, wy, cx: e.clientX, cy: e.clientY };
   }
 });
 
-// слушатели на window: прицел и камера не «застревают» при отпускании за краем окна
 window.addEventListener('mousemove', e => {
   if (pan) {
     camX -= (e.clientX - pan.px) / zoom;
@@ -402,12 +501,10 @@ window.addEventListener('mouseup', e => {
   if (pan) { pan = null; return; }
   if (!drag) return;
   const sel = document.getElementById('massSel').value;
-  // скорость запуска = вектор от точки старта к точке отпускания (в мировых координатах)
   const [swx, swy] = screenToWorld(drag.cx, drag.cy);
   const vx = (swx - drag.wx) * 0.05;
   const vy = (swy - drag.wy) * 0.05;
   if (sel === 'cloud') {
-    // разреженное облако: радиус в 3.5 раза больше «обычного» при той же массе
     bodies.push(new Body(drag.wx, drag.wy, vx, vy, 20, 250,
       { isCloud: true, radius: Math.cbrt(20) * 1.6 * 3.5 }));
   } else {
@@ -420,12 +517,7 @@ canvas.addEventListener('contextmenu', e => {
   e.preventDefault();
   drag = null;
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-  let closest = null, minD = Infinity;
-  for (const b of bodies) {
-    if (b.dead) continue;
-    const d = Math.hypot(b.x - wx, b.y - wy);
-    if (d < minD && d < Math.max(b.radius * 2, 20 / zoom)) { minD = d; closest = b; }
-  }
+  const closest = findBodyAt(wx, wy);
   if (!closest) return;
   const m = prompt('Новая масса (сейчас ' + Math.round(closest.mass) + '):', Math.round(closest.mass));
   if (m !== null && !isNaN(parseFloat(m))) closest.setMass(parseFloat(m));
@@ -445,11 +537,15 @@ document.getElementById('clear').addEventListener('click', () => { bodies = []; 
 document.getElementById('pause').addEventListener('click', () => { paused = !paused; });
 document.getElementById('slow').addEventListener('click', () => { timeScale = 0.2; });
 document.getElementById('fast').addEventListener('click', () => { timeScale = 10; });
+document.getElementById('explode').addEventListener('click', function () {
+  explodeMode = !explodeMode;
+  this.textContent = '💥 Взрыв: ' + (explodeMode ? 'вкл' : 'выкл');
+  this.classList.toggle('active', explodeMode);
+});
 
 // ---------- Цикл ----------
 function loop() {
   if (!paused) {
-    // подшаги: при ускорении делим шаг, чтобы Эйлер не разваливал орбиты
     const sub = timeScale > 2 ? Math.ceil(timeScale) : 1;
     for (let i = 0; i < sub; i++) step(DT * timeScale / sub);
   }
