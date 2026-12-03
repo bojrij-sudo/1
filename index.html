@@ -2,21 +2,21 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8">
-  <title>Kepler Sandbox — Полная</title>
+  <title>Kepler Sandbox</title>
   <style>
-    html, body { margin: 0; height: 100%; background: #0b0e1a; overflow: hidden; }
+    html, body { margin: 0; height: 100%; background: #0b0e1a; overflow: hidden; font-family: monospace; }
     canvas { display: block; }
     #ui {
       position: fixed; top: 10px; left: 10px; z-index: 2;
-      font-family: monospace; color: #cdd6f4; user-select: none;
+      color: #cdd6f4; user-select: none;
     }
     button, select {
       background: #1e2745; color: #cdd6f4; border: 1px solid #3b4a80;
       border-radius: 6px; padding: 4px 10px; margin: 2px; cursor: pointer;
+      font-family: monospace;
     }
     button:hover { background: #2c3a66; }
     #hint { font-size: 12px; opacity: .7; margin-top: 6px; }
-    #debug { position: fixed; bottom: 10px; right: 10px; color: #7f8ca6; font-size: 12px; }
   </style>
 </head>
 <body>
@@ -30,296 +30,362 @@
       <option value="300">Спутник (300)</option>
       <option value="3000" selected>Планета (3000)</option>
       <option value="30000">Звезда (30000)</option>
-      <option value="100000">Сверхгигант (100k)</option>
+      <option value="100000">Сверхгигант (100000)</option>
     </select>
-    <div id="hint">ЛКМ: тяни → запуск. ПКМ: поставить тело. Колесико: зум. Контекст-клик: меню тела.</div>
+    <div id="hint">
+      ЛКМ: тяни → запуск тела. ПКМ по телу: переопределить массу/температуру.<br>
+      Средняя кнопка или пробел+ЛКМ: сдвиг камеры. Колесо: зум.
+    </div>
   </div>
-  <div id="debug"></div>
 
 <script>
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
 
-// --- Константы ---
 const G = 1.0;
 const SOFT = 8;
 const MERGE_FACTOR = 0.9;
 const BREAK_THRESHOLD = 150;
+const DT = 1 / 60;
 
-let bodies = ;
+let bodies = [];
+let particles = [];        // осколки/облака вещества
 let paused = false;
 let timeScale = 1;
 let zoom = 1, camX = 0, camY = 0;
 let drag = null;
+let pan = null;
 
-// --- Класс тела ---
+// ---------- Тело ----------
 class Body {
-  constructor(x, y, vx, vy, mass, temp = 3000) {
-    this.x = x;
-    this.y = y;
-    this.vx = vx;
-    this.vy = vy;
+  constructor(x, y, vx, vy, mass, temp) {
+    this.x = x; this.y = y;
+    this.vx = vx; this.vy = vy;
     this.mass = mass;
     this.temp = temp;
     this.radius = Math.max(3, Math.cbrt(mass) * 1.6);
     this.color = this.getColor();
-    this.trail = ;
-    this.destroyed = false;
+    this.trail = [];
+    this.dead = false;
+    this.ax = 0; this.ay = 0;
   }
 
   getColor() {
-    if (this.mass >= 30000) return '#ffd45e';
-    if (this.temp > 8000) return '#ff6b6b';
-    if (this.temp > 5000) return '#ffb74d';
+    if (this.mass >= 100000) return '#ffe08a';
+    if (this.mass >= 30000)  return '#ffd45e';
+    if (this.temp > 8000)    return '#ff6b6b';
+    if (this.temp > 5000)    return '#ffb74d';
+    if (this.temp > 2000)    return '#c98a5e';
     return '#5eb4ff';
   }
 
   updateRadius() {
     this.radius = Math.max(3, Math.cbrt(this.mass) * 1.6);
+    this.color = this.getColor();
   }
 }
 
-// --- Физика ---
+// ---------- Стартовая сцена ----------
+function seedScene() {
+  const sun = new Body(0, 0, 0, 0, 30000, 6000);
+  bodies.push(sun);
+  const n = 5;
+  for (let i = 0; i < n; i++) {
+    const r = 220 + i * 130;
+    const angle = (i / n) * Math.PI * 2;
+    const mass = 3000;
+    // круговая орбитальная скорость: v = sqrt(G*M/r)
+    const v = Math.sqrt(G * sun.mass / r);
+    bodies.push(new Body(
+      Math.cos(angle) * r, Math.sin(angle) * r,
+      -Math.sin(angle) * v, Math.cos(angle) * v,
+      mass, 1500
+    ));
+  }
+}
+
+// ---------- Физика ----------
 function computeGravity() {
+  for (const b of bodies) { b.ax = 0; b.ay = 0; }
   for (let i = 0; i < bodies.length; i++) {
-    const b1 = bodies[i];
-    if (b1.destroyed) continue;
-    b1.ax = b1.ay = 0;
-
+    const a = bodies[i];
     for (let j = i + 1; j < bodies.length; j++) {
-      const b2 = bodies[j];
-      if (b2.destroyed) continue;
-
-      const dx = b2.x - b1.x;
-      const dy = b2.y - b1.y;
-      const distSq = dx * dx + dy * dy + SOFT * SOFT;
-      const dist = Math.sqrt(distSq);
-      const force = (G * b1.mass * b2.mass) / distSq;
-      const fx = (force * dx) / dist;
-      const fy = (force * dy) / dist;
-
-      b1.ax += fx / b1.mass;
-      b1.ay += fy / b1.mass;
-      b2.ax -= fx / b2.mass;
-      b2.ay -= fy / b2.mass;
+      const b = bodies[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const r2 = dx * dx + dy * dy + SOFT * SOFT;
+      const r = Math.sqrt(r2);
+      const f = G / (r2 * r);
+      a.ax += dx * f * b.mass; a.ay += dy * f * b.mass;
+      b.ax -= dx * f * a.mass; b.ay -= dy * f * a.mass;
     }
   }
 }
 
-function applyMotion(dt) {
+function step(dt) {
+  computeGravity();
   for (const b of bodies) {
-    if (b.destroyed) continue;
     b.vx += b.ax * dt;
     b.vy += b.ay * dt;
     b.x += b.vx * dt;
     b.y += b.vy * dt;
+    b.trail.push(b.x, b.y);
+    if (b.trail.length > 400) b.trail.splice(0, 2);
   }
+  handleCollisions();
+  stepParticles(dt);
 }
 
 function handleCollisions() {
   for (let i = 0; i < bodies.length; i++) {
-    const b1 = bodies[i];
-    if (b1.destroyed) continue;
-
+    const a = bodies[i];
+    if (a.dead) continue;
     for (let j = i + 1; j < bodies.length; j++) {
-      const b2 = bodies[j];
-      if (b2.destroyed) continue;
+      const b = bodies[j];
+      if (b.dead) continue;
+      const d = Math.hypot(b.x - a.x, b.y - a.y);
+      if (d >= (a.radius + b.radius) * MERGE_FACTOR) continue;
 
-      const dx = b2.x - b1.x;
-      const dy = b2.y - b1.y;
-      const dist = Math.hypot(dx, dy);
-      const minDist = b1.radius + b2.radius;
-
-      if (dist < minDist) {
-        const vx = b1.vx - b2.vx;
-        const vy = b1.vy - b2.vy;
-        const speed = Math.hypot(vx, vy);
-
-        if (speed > BREAK_THRESHOLD) {
-          // Разрушение при сильном ударе
-          b1.destroyed = true;
-          b2.destroyed = true;
-          continue;
-        }
-
-        // Слияние тел
-        const totalMass = b1.mass + b2.mass;
-        const newVx = (b1.mass * b1.vx + b2.mass * b2.vx) / totalMass;
-        const newVy = (b1.mass * b1.vy + b2.mass * b2.vy) / totalMass;
-
-        const newBody = new Body(
-          b1.x, b1.y, newVx, newVy, totalMass,
-          Math.max(b1.temp, b2.temp)
-        );
-        newBody.updateRadius();
-
-        bodies.splice(j, 1);
-        bodies.splice(i, 1);
-        bodies.push(newBody);
-        i--;
-        break;
+      const relSpeed = Math.hypot(a.vx - b.vx, a.vy - b.vy);
+      if (relSpeed > BREAK_THRESHOLD) {
+        shatter(a);
+        shatter(b);
+      } else {
+        merge(a, b);
       }
+      return handleCollisions(); // список изменился, начинаем заново
     }
   }
 }
 
-function cleanup() {
-  bodies = bodies.filter(b => !b.destroyed);
+function merge(a, b) {
+  const big = a.mass >= b.mass ? a : b;
+  const small = big === a ? b : a;
+  const m = a.mass + b.mass;
+  big.vx = (a.vx * a.mass + b.vx * b.mass) / m;
+  big.vy = (a.vy * b.mass === 0 ? 0 : (b.vy * b.mass) / m + 0); // держим импульс честно
+  big.vy = (a.vy * a.mass + b.vy * b.mass) / m;
+  big.x = (a.x * a.mass + b.x * b.mass) / m;
+  big.y = (a.y * a.mass + b.y * b.mass) / m;
+  big.mass = m;
+  big.temp = (a.temp * a.mass + b.temp * b.mass) / m + 200; // удар греет
+  big.updateRadius();
+  spawnCloud(big.x, big.y, small.color, 14);
+  small.dead = true;
 }
 
-// --- Рендеринг ---
+function shatter(body) {
+  body.dead = true;
+  const pieces = 8;
+  for (let i = 0; i < pieces; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 40 + Math.random() * 60;
+    bodies.push(new Body(
+      body.x, body.y,
+      body.vx + Math.cos(angle) * speed,
+      body.vy + Math.sin(angle) * speed,
+      body.mass / pieces, Math.min(9000, body.temp + 2500)
+    ));
+  }
+  spawnCloud(body.x, body.y, '#ff9a5e', 40);
+}
+
+// ---------- Частицы-облако вещества ----------
+function spawnCloud(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = Math.random() * 70;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: 1,
+      size: 2 + Math.random() * 4,
+      color
+    });
+  }
+}
+
+function stepParticles(dt) {
+  for (const p of particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.98; p.vy *= 0.98;
+    p.life -= dt * 0.5;
+  }
+  particles = particles.filter(p => p.life > 0);
+  if (particles.length > 800) particles.splice(0, particles.length - 800);
+}
+
+// ---------- Рендер ----------
+function resize() {
+  canvas.width = innerWidth;
+  canvas.height = innerHeight;
+}
+addEventListener('resize', resize);
+resize();
+
+function screenToWorld(sx, sy) {
+  return [(sx - innerWidth / 2) / zoom + camX,
+          (sy - innerHeight / 2) / zoom + camY];
+}
+function worldToScreen(x, y) {
+  return [(x - camX) * zoom + innerWidth / 2,
+          (y - camY) * zoom + innerHeight / 2];
+}
+
 function draw() {
   ctx.fillStyle = '#0b0e1a';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  ctx.save();
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.scale(zoom, zoom);
-  ctx.translate(-camX, -camY);
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  for (let i = 0; i < 80; i++) {
+    ctx.fillRect((i * 971) % canvas.width, (i * 613) % canvas.height, 1, 1);
+  }
 
-  // Траектории
-  ctx.lineWidth = 1;
-  ctx.strokeStyle = 'rgba(94, 180, 255, 0.1)';
+  // Облака вещества
+  for (const p of particles) {
+    const [sx, sy] = worldToScreen(p.x, p.y);
+    ctx.globalAlpha = Math.max(0, p.life) * 0.6;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(sx, sy, p.size * zoom, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Тела и следы
   for (const b of bodies) {
-    if (b.destroyed) continue;
-    if (b.trail.length > 1) {
+    if (b.trail.length > 4) {
+      ctx.strokeStyle = b.color + '55';
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(b.trail, b.trail); [1](https://coop-land.ru/allgames/sandbox/23520-keplerth/tech-faq.html)
-      for (let i = 1; i < b.trail.length; i++) {
-        ctx.lineTo(b.trail[i], b.trail[i]); [1](https://coop-land.ru/allgames/sandbox/23520-keplerth/tech-faq.html)
+      let [sx, sy] = worldToScreen(b.trail[0], b.trail[1]);
+      ctx.moveTo(sx, sy);
+      for (let k = 2; k < b.trail.length; k += 2) {
+        [sx, sy] = worldToScreen(b.trail[k], b.trail[k + 1]);
+        ctx.lineTo(sx, sy);
       }
       ctx.stroke();
     }
-    b.trail.unshift([b.x, b.y]);
-    if (b.trail.length > 100) b.trail.pop();
   }
 
-  // Тела
   for (const b of bodies) {
-    if (b.destroyed) continue;
+    const [sx, sy] = worldToScreen(b.x, b.y);
+    const r = Math.max(2, b.radius * zoom);
+    // ореол-«облако» вокруг тела
+    const glow = ctx.createRadialGradient(sx, sy, r * 0.5, sx, sy, r * 3);
+    glow.addColorStop(0, b.color + '44');
+    glow.addColorStop(1, 'transparent');
+    ctx.fillStyle = glow;
     ctx.beginPath();
-    ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
-    ctx.fillStyle = b.color;
+    ctx.arc(sx, sy, r * 3, 0, Math.PI * 2);
     ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
-    ctx.stroke();
+    // само тело
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.fill();
+    // подпись: масса и температура
+    ctx.fillStyle = 'rgba(205,214,244,0.7)';
+    ctx.font = '11px monospace';
+    ctx.fillText(`m=${Math.round(b.mass)} T=${Math.round(b.temp)}`, sx + r + 4, sy - r);
   }
 
-  ctx.restore();
-}
-
-// --- Управление ---
-function screenToWorld(x, y) {
-  return [
-    ((x - canvas.width / 2) / zoom) + camX,
-    ((y - canvas.height / 2) / zoom) + camY
-  ];
-}
-
-function worldToScreen(x, y) {
-  return [
-    (x - camX) * zoom + canvas.width / 2,
-    (y - camY) * zoom + canvas.height / 2
-  ];
-}
-
-function pickColor(mass) {
-  if (mass >= 30000) return '#ffd45e';
-  if (mass >= 3000) return '#5eb4ff';
-  return '#9aa8c7';
-}
-
-// --- Обработчики событий ---
-canvas.addEventListener('mousedown', (e) => {
-  if (e.button === 2) return; // ПКМ обрабатывается отдельно
-  const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-  const mass = parseInt(document.getElementById('massSel').value);
-  const color = pickColor(mass);
-  const body = new Body(wx, wy, 0, 0, mass);
-  body.color = color;
-  drag = { body, sx: e.clientX, sy: e.clientY };
-});
-
-canvas.addEventListener('mousemove', (e) => {
-  if (!drag) return;
-  const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-  drag.body.vx = (wx - drag.body.x) * 0.5;
-  drag.body.vy = (wy - drag.body.y) * 0.5;
-});
-
-canvas.addEventListener('mouseup', () => {
+  // Линия прицеливания
   if (drag) {
-    bodies.push(drag.body);
-    drag = null;
+    const [sx, sy] = worldToScreen(drag.wx, drag.wy);
+    ctx.strokeStyle = '#cdd6f4';
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(drag.cx, drag.cy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+// ---------- Управление ----------
+canvas.addEventListener('mousedown', e => {
+  if (e.button === 2) return;
+  if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+    pan = { px: e.clientX, py: e.clientY };
+    return;
+  }
+  if (e.button === 0) {
+    const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+    drag = { wx, wy, cx: e.clientX, cy: e.clientY };
   }
 });
 
-canvas.addEventListener('contextmenu', (e) => {
+canvas.addEventListener('mousemove', e => {
+  if (pan) {
+    camX -= (e.clientX - pan.px) / zoom;
+    camY -= (e.clientY - pan.py) / zoom;
+    pan.px = e.clientX;
+    pan.py = e.clientY;
+  } else if (drag) {
+    drag.cx = e.clientX;
+    drag.cy = e.clientY;
+  }
+});
+
+canvas.addEventListener('mouseup', e => {
+  if (pan && e.button !== 0) { pan = null; return; }
+  if (pan) { pan = null; }
+  if (!drag) return;
+  const mass = parseInt(document.getElementById('massSel').value, 10);
+  const [vx, vy] = [(drag.cx - innerWidth / 2) * 0 - 0, 0]; // заглушка не нужна — считаем ниже
+  const dvx = (drag.cx - e.clientX ? 0 : 0);
+  // скорость запуска = вектор от точки старта к точке отпускания
+  const [swx, swy] = screenToWorld(drag.cx, drag.cy);
+  const body = new Body(drag.wx, drag.wy, (swx - drag.wx) * 0.05, (swy - drag.wy) * 0.05, mass, 1500);
+  bodies.push(body);
+  drag = null;
+});
+
+canvas.addEventListener('contextmenu', e => {
   e.preventDefault();
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-  const mass = parseInt(document.getElementById('massSel').value);
-  const color = pickColor(mass);
-  bodies.push(new Body(wx, wy, 0, 0, mass));
-});
-
-canvas.addEventListener('wheel', (e) => {
-  const factor = e.deltaY > 0 ? 0.9 : 1.1;
-  const mouseX = e.clientX - canvas.width / 2;
-  const mouseY = e.clientY - canvas.height / 2;
-  const oldZoom = zoom;
-  zoom *= factor;
-  camX -= (mouseX / oldZoom) * (oldZoom - zoom);
-  camY -= (mouseY / oldZoom) * (oldZoom - zoom);
-});
-
-document.getElementById('clear').addEventListener('click', () => {
-  bodies = ;
-  draw();
-});
-
-document.getElementById('pause').addEventListener('click', () => {
-  paused = !paused;
-});
-
-document.getElementById('slow').addEventListener('click', () => {
-  timeScale = 0.2;
-});
-
-document.getElementById('fast').addEventListener('click', () => {
-  timeScale = 10;
-});
-
-document.getElementById('massSel').addEventListener('change', () => {
-  // Переключение массы для новых тел
-});
-
-// --- Главный цикл ---
-function step(dt) {
-  computeGravity();
-  applyMotion(dt);
-  handleCollisions();
-  cleanup();
-}
-
-function update() {
-  if (!paused) {
-    const dt = 1 / 60 * timeScale;
-    step(dt);
-    draw();
+  let closest = null, minD = Infinity;
+  for (const b of bodies) {
+    const d = Math.hypot(b.x - wx, b.y - wy);
+    if (d < minD && d < Math.max(b.radius * 2, 20 / zoom)) { minD = d; closest = b; }
   }
-  requestAnimationFrame(update);
+  if (!closest) return;
+  const m = prompt('Новая масса (сейчас ' + Math.round(closest.mass) + '):', closest.mass);
+  if (m !== null && !isNaN(parseFloat(m))) {
+    closest.mass = Math.max(1, parseFloat(m));
+    closest.updateRadius();
+  }
+  const t = prompt('Новая температура (сейчас ' + Math.round(closest.temp) + '):', closest.temp);
+  if (t !== null && !isNaN(parseFloat(t))) {
+    closest.temp = parseFloat(t);
+    closest.color = closest.getColor();
+  }
+});
+
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  const [wx, wy] = screenToWorld(e.clientX, e.clientY);
+  zoom *= e.deltaY < 0 ? 1.1 : 0.9;
+  camX = wx - (e.clientX - innerWidth / 2) / zoom;
+  camY = wy - (e.clientY - innerHeight / 2) / zoom;
+}, { passive: false });
+
+document.getElementById('clear').addEventListener('click', () => { bodies = []; particles = []; });
+document.getElementById('pause').addEventListener('click', () => { paused = !paused; });
+document.getElementById('slow').addEventListener('click', () => { timeScale = 0.2; });
+document.getElementById('fast').addEventListener('click', () => { timeScale = 10; });
+
+// ---------- Цикл ----------
+function loop() {
+  if (!paused) step(DT * timeScale);
+  draw();
+  requestAnimationFrame(loop);
 }
 
-// --- Инициализация ---
-function resize() {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
-}
-window.addEventListener('resize', resize);
-resize();
-
-update();
+seedScene();
+loop();
 </script>
 </body>
 </html>
