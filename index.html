@@ -27,13 +27,14 @@
     <button id="fast">×10</button>
     <button id="clear">Очистить</button>
     <select id="massSel">
+      <option value="cloud">Облако частиц</option>
       <option value="300">Спутник (300)</option>
       <option value="3000" selected>Планета (3000)</option>
       <option value="30000">Звезда (30000)</option>
       <option value="100000">Сверхгигант (100000)</option>
     </select>
     <div id="hint">
-      ЛКМ: тяни → запуск тела. ПКМ по телу: переопределить массу/температуру.<br>
+      ЛКМ: тяни → запуск тела. ПКМ по телу: масса и радиус.<br>
       Средняя кнопка или пробел+ЛКМ: сдвиг камеры. Колесо: зум.
     </div>
   </div>
@@ -47,10 +48,11 @@ const SOFT = 8;
 const MERGE_FACTOR = 0.9;
 const BREAK_THRESHOLD = 150;
 const MIN_SHATTER_MASS = 1000;   // ниже — только слияние, чтобы не дробить в бесконечность
+const CLOUD_SOLIDIFY_MASS = 300; // облако тяжелее — становится обычным телом
 const DT = 1 / 60;
 
 let bodies = [];
-let particles = [];
+let particles = [];        // косметические брызги вещества
 let paused = false;
 let timeScale = 1;
 let zoom = 1, camX = 0, camY = 0;
@@ -59,19 +61,36 @@ let pan = null;
 
 // ---------- Тело ----------
 class Body {
-  constructor(x, y, vx, vy, mass, temp) {
+  constructor(x, y, vx, vy, mass, temp, opts = {}) {
     this.x = x; this.y = y;
     this.vx = vx; this.vy = vy;
-    this.mass = mass;
+    this.mass = Math.max(1, mass);
     this.temp = temp;
-    this.radius = Math.max(3, Math.cbrt(mass) * 1.6);
+    this.isCloud = !!opts.isCloud;
+    this.radius = opts.radius !== undefined
+      ? Math.max(3, opts.radius)
+      : Math.max(3, Math.cbrt(this.mass) * 1.6);
     this.color = this.getColor();
     this.trail = [];
     this.dead = false;
     this.ax = 0; this.ay = 0;
+    // точечная структура облака (генерируется один раз, чтобы не мерцало)
+    this.speckles = [];
+    if (this.isCloud) {
+      for (let i = 0; i < 32; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const rr = Math.sqrt(Math.random());
+        this.speckles.push([Math.cos(a) * rr, Math.sin(a) * rr]);
+      }
+    }
+  }
+
+  get density() {
+    return this.mass / ((4 / 3) * Math.PI * this.radius ** 3);
   }
 
   getColor() {
+    if (this.isCloud) return '#a8b6c8';
     if (this.mass >= 100000) return '#ffe08a';
     if (this.mass >= 30000)  return '#ffd45e';
     if (this.temp > 8000)    return '#ff6b6b';
@@ -80,8 +99,22 @@ class Body {
     return '#5eb4ff';
   }
 
-  updateRadius() {
-    this.radius = Math.max(3, Math.cbrt(this.mass) * 1.6);
+  // масса меняется — радиус подстраивается так, чтобы плотность сохранилась
+  setMass(m) {
+    const d = this.density;
+    this.mass = Math.max(1, m);
+    this.radius = Math.max(3, Math.cbrt(this.mass / (d * (4 / 3) * Math.PI)));
+    this.color = this.getColor();
+  }
+
+  // радиус меняется — меняется плотность
+  setRadius(r) {
+    this.radius = Math.max(3, r);
+    this.color = this.getColor();
+  }
+
+  setTemp(t) {
+    this.temp = t;
     this.color = this.getColor();
   }
 }
@@ -94,6 +127,7 @@ function seedScene() {
   for (let i = 0; i < n; i++) {
     const r = 220 + i * 130;
     const angle = (i / n) * Math.PI * 2;
+    // круговая орбитальная скорость: v = sqrt(G*M/r)
     const v = Math.sqrt(G * sun.mass / r);
     bodies.push(new Body(
       Math.cos(angle) * r, Math.sin(angle) * r,
@@ -134,7 +168,7 @@ function step(dt) {
     if (b.trail.length > 400) b.trail.splice(0, 2);
   }
   handleCollisions();
-  bodies = bodies.filter(b => !b.dead);   // убираем призраков
+  bodies = bodies.filter(b => !b.dead);   // убираем «призраков»
   stepParticles(dt);
 }
 
@@ -161,7 +195,7 @@ function handleCollisions() {
           merge(a, b);
         }
         changed = true;
-        break outer;   // список изменился — начинаем проход заново, но без рекурсии
+        break outer;   // список изменился — начинаем проход заново
       }
     }
   }
@@ -175,9 +209,13 @@ function merge(a, b) {
   big.vy = (a.vy * a.mass + b.vy * b.mass) / m;
   big.x = (a.x * a.mass + b.x * b.mass) / m;
   big.y = (a.y * a.mass + b.y * b.mass) / m;
+  // объёмы складываются, плотность пересчитывается сама
+  big.radius = Math.max(3, Math.cbrt(a.radius ** 3 + b.radius ** 3));
   big.mass = m;
-  big.temp = (a.temp * a.mass + b.temp * b.mass) / m + 200;
-  big.updateRadius();
+  big.setTemp((a.temp * a.mass + b.temp * b.mass) / m + 200); // удар греет
+  // облако, набрав массу, сгущается в обычное тело
+  if (big.isCloud && big.mass >= CLOUD_SOLIDIFY_MASS) big.isCloud = false;
+  big.color = big.getColor();
   spawnCloud(big.x, big.y, small.color, 14);
   small.dead = true;
 }
@@ -201,7 +239,7 @@ function shatter(body) {
   spawnCloud(body.x, body.y, '#ff9a5e', 40);
 }
 
-// ---------- Частицы-облако вещества ----------
+// ---------- Частицы-брызги (косметика) ----------
 function spawnCloud(x, y, color, count) {
   for (let i = 0; i < count; i++) {
     const angle = Math.random() * Math.PI * 2;
@@ -254,6 +292,7 @@ function draw() {
     ctx.fillRect((i * 971) % canvas.width, (i * 613) % canvas.height, 1, 1);
   }
 
+  // Брызги
   for (const p of particles) {
     const [sx, sy] = worldToScreen(p.x, p.y);
     ctx.globalAlpha = Math.max(0, p.life) * 0.6;
@@ -264,10 +303,11 @@ function draw() {
   }
   ctx.globalAlpha = 1;
 
+  // Следы
   for (const b of bodies) {
     if (b.dead) continue;
     if (b.trail.length > 4) {
-      ctx.strokeStyle = b.color + '55';
+      ctx.strokeStyle = b.color + (b.isCloud ? '22' : '55');
       ctx.lineWidth = 1;
       ctx.beginPath();
       let [sx, sy] = worldToScreen(b.trail[0], b.trail[1]);
@@ -280,26 +320,46 @@ function draw() {
     }
   }
 
+  // Тела
   for (const b of bodies) {
     if (b.dead) continue;
     const [sx, sy] = worldToScreen(b.x, b.y);
     const r = Math.max(2, b.radius * zoom);
+
+    // ореол: у облака слабее
     const glow = ctx.createRadialGradient(sx, sy, r * 0.5, sx, sy, r * 3);
-    glow.addColorStop(0, b.color + '44');
+    glow.addColorStop(0, b.color + (b.isCloud ? '22' : '44'));
     glow.addColorStop(1, 'transparent');
     ctx.fillStyle = glow;
     ctx.beginPath();
     ctx.arc(sx, sy, r * 3, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = b.color;
-    ctx.beginPath();
-    ctx.arc(sx, sy, r, 0, Math.PI * 2);
-    ctx.fill();
+
+    if (b.isCloud) {
+      // россыпь мелких частиц вместо сплошного шара
+      ctx.fillStyle = b.color;
+      for (const [ux, uy] of b.speckles) {
+        ctx.globalAlpha = 0.4 + 0.4 * Math.random();
+        ctx.beginPath();
+        ctx.arc(sx + ux * r * 1.15, sy + uy * r * 1.15, Math.max(1, 1.4 * zoom), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // подпись: масса, температура, радиус, плотность
     ctx.fillStyle = 'rgba(205,214,244,0.7)';
     ctx.font = '11px monospace';
     ctx.fillText(`m=${Math.round(b.mass)} T=${Math.round(b.temp)}`, sx + r + 4, sy - r);
+    ctx.fillText(`R=${b.radius.toFixed(1)} ρ=${b.density.toFixed(3)}`, sx + r + 4, sy - r + 13);
   }
 
+  // Линия прицеливания
   if (drag) {
     const [sx, sy] = worldToScreen(drag.wx, drag.wy);
     ctx.strokeStyle = '#cdd6f4';
@@ -314,7 +374,7 @@ function draw() {
 
 // ---------- Управление ----------
 canvas.addEventListener('mousedown', e => {
-  if (e.button === 2) { drag = null; return; }   // ПКМ сбрасывает прицеливание
+  if (e.button === 2) { drag = null; return; }
   if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
     pan = { px: e.clientX, py: e.clientY };
     return;
@@ -325,7 +385,8 @@ canvas.addEventListener('mousedown', e => {
   }
 });
 
-canvas.addEventListener('mousemove', e => {
+// слушатели на window: прицел и камера не «застревают» при отпускании за краем окна
+window.addEventListener('mousemove', e => {
   if (pan) {
     camX -= (e.clientX - pan.px) / zoom;
     camY -= (e.clientY - pan.py) / zoom;
@@ -337,18 +398,27 @@ canvas.addEventListener('mousemove', e => {
   }
 });
 
-canvas.addEventListener('mouseup', e => {
+window.addEventListener('mouseup', e => {
   if (pan) { pan = null; return; }
   if (!drag) return;
-  const mass = parseInt(document.getElementById('massSel').value, 10);
+  const sel = document.getElementById('massSel').value;
   // скорость запуска = вектор от точки старта к точке отпускания (в мировых координатах)
   const [swx, swy] = screenToWorld(drag.cx, drag.cy);
-  bodies.push(new Body(drag.wx, drag.wy, (swx - drag.wx) * 0.05, (swy - drag.wy) * 0.05, mass, 1500));
+  const vx = (swx - drag.wx) * 0.05;
+  const vy = (swy - drag.wy) * 0.05;
+  if (sel === 'cloud') {
+    // разреженное облако: радиус в 3.5 раза больше «обычного» при той же массе
+    bodies.push(new Body(drag.wx, drag.wy, vx, vy, 20, 250,
+      { isCloud: true, radius: Math.cbrt(20) * 1.6 * 3.5 }));
+  } else {
+    bodies.push(new Body(drag.wx, drag.wy, vx, vy, parseInt(sel, 10), 1500));
+  }
   drag = null;
 });
 
 canvas.addEventListener('contextmenu', e => {
   e.preventDefault();
+  drag = null;
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
   let closest = null, minD = Infinity;
   for (const b of bodies) {
@@ -357,22 +427,16 @@ canvas.addEventListener('contextmenu', e => {
     if (d < minD && d < Math.max(b.radius * 2, 20 / zoom)) { minD = d; closest = b; }
   }
   if (!closest) return;
-  const m = prompt('Новая масса (сейчас ' + Math.round(closest.mass) + '):', closest.mass);
-  if (m !== null && !isNaN(parseFloat(m))) {
-    closest.mass = Math.max(1, parseFloat(m));
-    closest.updateRadius();
-  }
-  const t = prompt('Новая температура (сейчас ' + Math.round(closest.temp) + '):', closest.temp);
-  if (t !== null && !isNaN(parseFloat(t))) {
-    closest.temp = parseFloat(t);
-    closest.color = closest.getColor();
-  }
+  const m = prompt('Новая масса (сейчас ' + Math.round(closest.mass) + '):', Math.round(closest.mass));
+  if (m !== null && !isNaN(parseFloat(m))) closest.setMass(parseFloat(m));
+  const r = prompt('Новый радиус (сейчас ' + closest.radius.toFixed(1) + '):', closest.radius.toFixed(1));
+  if (r !== null && !isNaN(parseFloat(r))) closest.setRadius(parseFloat(r));
 });
 
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
-  zoom *= e.deltaY < 0 ? 1.1 : 0.9;
+  zoom = Math.min(10, Math.max(0.05, zoom * (e.deltaY < 0 ? 1.1 : 0.9)));
   camX = wx - (e.clientX - innerWidth / 2) / zoom;
   camY = wy - (e.clientY - innerHeight / 2) / zoom;
 }, { passive: false });
