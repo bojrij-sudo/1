@@ -46,10 +46,11 @@ const G = 1.0;
 const SOFT = 8;
 const MERGE_FACTOR = 0.9;
 const BREAK_THRESHOLD = 150;
+const MIN_SHATTER_MASS = 1000;   // ниже — только слияние, чтобы не дробить в бесконечность
 const DT = 1 / 60;
 
 let bodies = [];
-let particles = [];        // осколки/облака вещества
+let particles = [];
 let paused = false;
 let timeScale = 1;
 let zoom = 1, camX = 0, camY = 0;
@@ -93,13 +94,11 @@ function seedScene() {
   for (let i = 0; i < n; i++) {
     const r = 220 + i * 130;
     const angle = (i / n) * Math.PI * 2;
-    const mass = 3000;
-    // круговая орбитальная скорость: v = sqrt(G*M/r)
     const v = Math.sqrt(G * sun.mass / r);
     bodies.push(new Body(
       Math.cos(angle) * r, Math.sin(angle) * r,
       -Math.sin(angle) * v, Math.cos(angle) * v,
-      mass, 1500
+      3000, 1500
     ));
   }
 }
@@ -109,8 +108,10 @@ function computeGravity() {
   for (const b of bodies) { b.ax = 0; b.ay = 0; }
   for (let i = 0; i < bodies.length; i++) {
     const a = bodies[i];
+    if (a.dead) continue;
     for (let j = i + 1; j < bodies.length; j++) {
       const b = bodies[j];
+      if (b.dead) continue;
       const dx = b.x - a.x, dy = b.y - a.y;
       const r2 = dx * dx + dy * dy + SOFT * SOFT;
       const r = Math.sqrt(r2);
@@ -124,6 +125,7 @@ function computeGravity() {
 function step(dt) {
   computeGravity();
   for (const b of bodies) {
+    if (b.dead) continue;
     b.vx += b.ax * dt;
     b.vy += b.ay * dt;
     b.x += b.vx * dt;
@@ -132,27 +134,35 @@ function step(dt) {
     if (b.trail.length > 400) b.trail.splice(0, 2);
   }
   handleCollisions();
+  bodies = bodies.filter(b => !b.dead);   // убираем призраков
   stepParticles(dt);
 }
 
 function handleCollisions() {
-  for (let i = 0; i < bodies.length; i++) {
-    const a = bodies[i];
-    if (a.dead) continue;
-    for (let j = i + 1; j < bodies.length; j++) {
-      const b = bodies[j];
-      if (b.dead) continue;
-      const d = Math.hypot(b.x - a.x, b.y - a.y);
-      if (d >= (a.radius + b.radius) * MERGE_FACTOR) continue;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    outer:
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i];
+      if (a.dead) continue;
+      for (let j = i + 1; j < bodies.length; j++) {
+        const b = bodies[j];
+        if (b.dead) continue;
+        const d = Math.hypot(b.x - a.x, b.y - a.y);
+        if (d >= (a.radius + b.radius) * MERGE_FACTOR) continue;
 
-      const relSpeed = Math.hypot(a.vx - b.vx, a.vy - b.vy);
-      if (relSpeed > BREAK_THRESHOLD) {
-        shatter(a);
-        shatter(b);
-      } else {
-        merge(a, b);
+        const relSpeed = Math.hypot(a.vx - b.vx, a.vy - b.vy);
+        if (relSpeed > BREAK_THRESHOLD &&
+            a.mass > MIN_SHATTER_MASS && b.mass > MIN_SHATTER_MASS) {
+          shatter(a);
+          shatter(b);
+        } else {
+          merge(a, b);
+        }
+        changed = true;
+        break outer;   // список изменился — начинаем проход заново, но без рекурсии
       }
-      return handleCollisions(); // список изменился, начинаем заново
     }
   }
 }
@@ -162,12 +172,11 @@ function merge(a, b) {
   const small = big === a ? b : a;
   const m = a.mass + b.mass;
   big.vx = (a.vx * a.mass + b.vx * b.mass) / m;
-  big.vy = (a.vy * b.mass === 0 ? 0 : (b.vy * b.mass) / m + 0); // держим импульс честно
   big.vy = (a.vy * a.mass + b.vy * b.mass) / m;
   big.x = (a.x * a.mass + b.x * b.mass) / m;
   big.y = (a.y * a.mass + b.y * b.mass) / m;
   big.mass = m;
-  big.temp = (a.temp * a.mass + b.temp * b.mass) / m + 200; // удар греет
+  big.temp = (a.temp * a.mass + b.temp * b.mass) / m + 200;
   big.updateRadius();
   spawnCloud(big.x, big.y, small.color, 14);
   small.dead = true;
@@ -177,10 +186,13 @@ function shatter(body) {
   body.dead = true;
   const pieces = 8;
   for (let i = 0; i < pieces; i++) {
-    const angle = Math.random() * Math.PI * 2;
-    const speed = 40 + Math.random() * 60;
+    const angle = (i / pieces) * Math.PI * 2 + Math.random() * 0.4;
+    const speed = BREAK_THRESHOLD * 0.7 + Math.random() * 60;
+    // сдвиг от центра, чтобы осколки не рождались внутри друг друга
+    const off = Math.cbrt(body.mass / pieces) * 1.6;
     bodies.push(new Body(
-      body.x, body.y,
+      body.x + Math.cos(angle) * off,
+      body.y + Math.sin(angle) * off,
       body.vx + Math.cos(angle) * speed,
       body.vy + Math.sin(angle) * speed,
       body.mass / pieces, Math.min(9000, body.temp + 2500)
@@ -242,7 +254,6 @@ function draw() {
     ctx.fillRect((i * 971) % canvas.width, (i * 613) % canvas.height, 1, 1);
   }
 
-  // Облака вещества
   for (const p of particles) {
     const [sx, sy] = worldToScreen(p.x, p.y);
     ctx.globalAlpha = Math.max(0, p.life) * 0.6;
@@ -253,8 +264,8 @@ function draw() {
   }
   ctx.globalAlpha = 1;
 
-  // Тела и следы
   for (const b of bodies) {
+    if (b.dead) continue;
     if (b.trail.length > 4) {
       ctx.strokeStyle = b.color + '55';
       ctx.lineWidth = 1;
@@ -270,9 +281,9 @@ function draw() {
   }
 
   for (const b of bodies) {
+    if (b.dead) continue;
     const [sx, sy] = worldToScreen(b.x, b.y);
     const r = Math.max(2, b.radius * zoom);
-    // ореол-«облако» вокруг тела
     const glow = ctx.createRadialGradient(sx, sy, r * 0.5, sx, sy, r * 3);
     glow.addColorStop(0, b.color + '44');
     glow.addColorStop(1, 'transparent');
@@ -280,18 +291,15 @@ function draw() {
     ctx.beginPath();
     ctx.arc(sx, sy, r * 3, 0, Math.PI * 2);
     ctx.fill();
-    // само тело
     ctx.fillStyle = b.color;
     ctx.beginPath();
     ctx.arc(sx, sy, r, 0, Math.PI * 2);
     ctx.fill();
-    // подпись: масса и температура
     ctx.fillStyle = 'rgba(205,214,244,0.7)';
     ctx.font = '11px monospace';
     ctx.fillText(`m=${Math.round(b.mass)} T=${Math.round(b.temp)}`, sx + r + 4, sy - r);
   }
 
-  // Линия прицеливания
   if (drag) {
     const [sx, sy] = worldToScreen(drag.wx, drag.wy);
     ctx.strokeStyle = '#cdd6f4';
@@ -306,7 +314,7 @@ function draw() {
 
 // ---------- Управление ----------
 canvas.addEventListener('mousedown', e => {
-  if (e.button === 2) return;
+  if (e.button === 2) { drag = null; return; }   // ПКМ сбрасывает прицеливание
   if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
     pan = { px: e.clientX, py: e.clientY };
     return;
@@ -330,16 +338,12 @@ canvas.addEventListener('mousemove', e => {
 });
 
 canvas.addEventListener('mouseup', e => {
-  if (pan && e.button !== 0) { pan = null; return; }
-  if (pan) { pan = null; }
+  if (pan) { pan = null; return; }
   if (!drag) return;
   const mass = parseInt(document.getElementById('massSel').value, 10);
-  const [vx, vy] = [(drag.cx - innerWidth / 2) * 0 - 0, 0]; // заглушка не нужна — считаем ниже
-  const dvx = (drag.cx - e.clientX ? 0 : 0);
-  // скорость запуска = вектор от точки старта к точке отпускания
+  // скорость запуска = вектор от точки старта к точке отпускания (в мировых координатах)
   const [swx, swy] = screenToWorld(drag.cx, drag.cy);
-  const body = new Body(drag.wx, drag.wy, (swx - drag.wx) * 0.05, (swy - drag.wy) * 0.05, mass, 1500);
-  bodies.push(body);
+  bodies.push(new Body(drag.wx, drag.wy, (swx - drag.wx) * 0.05, (swy - drag.wy) * 0.05, mass, 1500));
   drag = null;
 });
 
@@ -348,6 +352,7 @@ canvas.addEventListener('contextmenu', e => {
   const [wx, wy] = screenToWorld(e.clientX, e.clientY);
   let closest = null, minD = Infinity;
   for (const b of bodies) {
+    if (b.dead) continue;
     const d = Math.hypot(b.x - wx, b.y - wy);
     if (d < minD && d < Math.max(b.radius * 2, 20 / zoom)) { minD = d; closest = b; }
   }
@@ -379,7 +384,11 @@ document.getElementById('fast').addEventListener('click', () => { timeScale = 10
 
 // ---------- Цикл ----------
 function loop() {
-  if (!paused) step(DT * timeScale);
+  if (!paused) {
+    // подшаги: при ускорении делим шаг, чтобы Эйлер не разваливал орбиты
+    const sub = timeScale > 2 ? Math.ceil(timeScale) : 1;
+    for (let i = 0; i < sub; i++) step(DT * timeScale / sub);
+  }
   draw();
   requestAnimationFrame(loop);
 }
