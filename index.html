@@ -1,19 +1,273 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Змейка</title>
-  <link rel="stylesheet" href="style.css">
+<meta charset="UTF-8">
+<title>Kepler Sandbox</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0e1a; overflow: hidden; }
+  canvas { display: block; }
+  #ui {
+    position: fixed; top: 10px; left: 10px; z-index: 2;
+    font-family: monospace; color: #cdd6f4; user-select: none;
+  }
+  button, select {
+    background: #1e2745; color: #cdd6f4; border: 1px solid #3b4a80;
+    border-radius: 6px; padding: 4px 10px; margin: 2px; cursor: pointer;
+    font-family: monospace;
+  }
+  button:hover { background: #2c3a66; }
+  #hint { font-size: 12px; opacity: .7; margin-top: 6px; }
+</style>
 </head>
 <body>
-  <h1>🐍 Змейка</h1>
-  <div class="info">
-    <span>Счёт: <b id="score">0</b></span>
-    <span>Рекорд: <b id="record">0</b></span>
-  </div>
-  <canvas id="game" width="400" height="400"></canvas>
-  <p id="message" class="hidden">Игра окончена! Нажмите пробел, чтобы начать заново.</p>
-  <script src="script.js"></script>
+<canvas id="c"></canvas>
+<div id="ui">
+  <button id="pause">⏸</button>
+  <button id="slow">×0.2</button>
+  <button id="fast">×10</button>
+  <button id="clear">Очистить</button>
+  <select id="massSel">
+    <option value="300">Спутник</option>
+    <option value="3000" selected>Планета</option>
+    <option value="30000">Звезда</option>
+  </select>
+  <div id="hint">Тяни мышкой: точка старта → направление и сила запуска. Колесо — зум.</div>
+</div>
+
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const G = 1.0;               // гравитационная константа (в условных единицах)
+const SOFT = 8;              // сглаживание, чтобы не было деления на ноль
+const MERGE_FACTOR = 0.9;    // сливаются, если расстояние < суммы радиусов * 0.9
+
+let bodies = [];
+let paused = false, timeScale = 1;
+let zoom = 1, camX = 0, camY = 0;
+
+// ---------- Тело ----------
+class Body {
+  constructor(x, y, vx, vy, mass, color) {
+    this.x = x; this.y = y;
+    this.vx = vx; this.vy = vy;
+    this.mass = mass;
+    this.radius = Math.max(3, Math.cbrt(mass) * 1.6);
+    this.color = color || pickColor(mass);
+    this.trail = [];
+  }
+}
+
+function pickColor(mass) {
+  if (mass >= 30000) return '#ffd45e';   // звезда
+  if (mass >= 3000)  return '#5eb4ff';   // планета
+  return '#9aa8c7';                      // спутник
+}
+
+// ---------- Физика ----------
+function computeGravity() {
+  for (const b of bodies) {
+    let ax = 0, ay = 0;
+    for (const o of bodies) {
+      if (o === b) continue;
+      const dx = o.x - b.x, dy = o.y - b.y;
+      const r2 = dx * dx + dy * dy + SOFT * SOFT;
+      const r = Math.sqrt(r2);
+      const f = G * o.mass / (r2 * r);
+      ax += dx * f; ay += dy * f;
+    }
+    b.ax = ax; b.ay = ay;
+  }
+}
+
+function step(dt) {
+  computeGravity();
+  for (const b of bodies) {
+    // Leapfrog: полшага скорости, шаг позиции, полшага скорости
+    b.vx += b.ax * dt / 2; b.vy += b.ay * dt / 2;
+    b.x += b.vx * dt;      b.y += b.vy * dt;
+    b.vx += b.ax * dt / 2; b.vy += b.ay * dt / 2;
+
+    b.trail.push(b.x, b.y);
+    if (b.trail.length > 400) b.trail.splice(0, 2);
+  }
+  handleCollisions();
+}
+
+function handleCollisions() {
+  for (let i = 0; i < bodies.length; i++) {
+    for (let j = i + 1; j < bodies.length; j++) {
+      const a = bodies[i], b = bodies[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      if (d < (a.radius + b.radius) * MERGE_FACTOR) {
+        // импульс сохраняется, масса складывается — меньшее тело поглощается
+        const big = a.mass >= b.mass ? a : b;
+        const small = a.mass >= b.mass ? b : a;
+        const m = a.mass + b.mass;
+        big.vx = (a.vx * a.mass + b.vx * b.mass) / m;
+        big.vy = (a.vy * a.mass + b.vy * b.mass) / m;
+        big.x = (a.x * a.mass + b.x * b.mass) / m;
+        big.y = (a.y * a.mass + b.y * b.mass) / m;
+        big.mass = m;
+        big.radius = Math.max(3, Math.cbrt(m) * 1.6);
+        bodies.splice(bodies.indexOf(small), 1);
+        i = j = bodies.length; // перезапуск цикла после мутации массива
+      }
+    }
+  }
+}
+
+// Предсказание орбиты: брошенное тело летит только в поле самого массивного тела
+function predictPath(x, y, vx, vy, steps) {
+  const star = bodies.filter(b => b.mass >= 30000)[0];
+  const pts = [];
+  if (!star || bodies.length === 0) return pts;
+  const dt = 0.05;
+  for (let s = 0; s < steps; s++) {
+    const dx = star.x - x, dy = star.y - y;
+    const r2 = dx * dx + dy * dy + SOFT * SOFT;
+    const r = Math.sqrt(r2);
+    const f = G * star.mass / (r2 * r);
+    vx += dx * f * dt; vy += dy * f * dt;
+    x += vx * dt; y += vy * dt;
+    if (s % 3 === 0) pts.push(x, y);
+  }
+  return pts;
+}
+
+// ---------- Рендер ----------
+function resize() {
+  canvas.width = innerWidth; canvas.height = innerHeight;
+}
+addEventListener('resize', resize); resize();
+
+function worldToScreen(x, y) {
+  return [ (x - camX) * zoom + innerWidth / 2,
+           (y - camY) * zoom + innerHeight / 2 ];
+}
+
+function draw() {
+  ctx.fillStyle = '#0b0e1a';
+  ctx.fillRect(0, 0, innerWidth, innerHeight);
+
+  // звёзды-фон (статичные)
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  for (let i = 0; i < 80; i++) {
+    const sx = (i * 971) % innerWidth, sy = (i * 613) % innerHeight;
+    ctx.fillRect(sx, sy, 1, 1);
+  }
+
+  for (const b of bodies) {
+    // след
+    if (b.trail.length > 4) {
+      ctx.strokeStyle = b.color + '55';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      let [sx, sy] = worldToScreen(b.trail[0], b.trail[1]);
+      ctx.moveTo(sx, sy);
+      for (let k = 2; k < b.trail.length; k += 2) {
+        [sx, sy] = worldToScreen(b.trail[k], b.trail[k + 1]);
+        ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+    }
+    const [sx, sy] = worldToScreen(b.x, b.y);
+    const r = Math.max(2, b.radius * zoom);
+    const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r * 3);
+    grad.addColorStop(0, b.color);
+    grad.addColorStop(1, 'transparent');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r * 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // вектор запуска
+  if (drag.active) {
+    ctx.strokeStyle = '#7ee787';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(drag.sx, drag.sy);
+    ctx.lineTo(drag.cx, drag.cy);
+    ctx.stroke();
+    // предсказание
+    const pts = predictPath(
+      screenToWorld(drag.sx, drag.sy)[0], screenToWorld(drag.sx, drag.sy)[1],
+      launchVel()[0], launchVel()[1], 400
+    );
+    ctx.strokeStyle = '#7ee78766';
+    ctx.beginPath();
+    if (pts.length > 2) {
+      let [px, py] = worldToScreen(pts[0], pts[1]);
+      ctx.moveTo(px, py);
+      for (let k = 2; k < pts.length; k += 2) {
+        [px, py] = worldToScreen(pts[k], pts[k + 1]);
+        ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+  }
+}
+
+function screenToWorld(sx, sy) {
+  return [ (sx - innerWidth / 2) / zoom + camX,
+           (sy - innerHeight / 2) / zoom + camY ];
+}
+
+// ---------- Управление ----------
+const drag = { active: false, sx: 0, sy: 0, cx: 0, cy: 0 };
+
+function launchVel() {
+  const [wx, wy] = screenToWorld(drag.sx, drag.sy);
+  const [cx, cy] = screenToWorld(drag.cx, drag.cy);
+  return [ (cx - wx) * 0.05, (cy - wy) * 0.05 ];
+}
+
+canvas.addEventListener('mousedown', e => {
+  drag.active = true;
+  drag.sx = drag.cx = e.clientX; drag.sy = drag.cy = e.clientY;
+});
+canvas.addEventListener('mousemove', e => {
+  if (drag.active) { drag.cx = e.clientX; drag.cy = e.clientY; }
+});
+canvas.addEventListener('mouseup', e => {
+  if (!drag.active) return;
+  drag.active = false;
+  drag.cx = e.clientX; drag.cy = e.clientY;
+  const [wx, wy] = screenToWorld(drag.sx, drag.sy);
+  const mass = +document.getElementById('massSel').value;
+  const [vx, vy] = launchVel();
+  bodies.push(new Body(wx, wy, vx, vy, mass));
+});
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  zoom *= e.deltaY < 0 ? 1.1 : 0.9;
+});
+
+document.getElementById('pause').onclick = () => paused = !paused;
+document.getElementById('slow').onclick = () => timeScale = 0.2;
+document.getElementById('fast').onclick = () => timeScale = 10;
+document.getElementById('clear').onclick = () => bodies = [];
+
+// ---------- Стартовая система ----------
+bodies.push(new Body(0, 0, 0, 0, 60000, '#ffd45e'));
+bodies.push(new Body(250, 0, 0, Math.sqrt(G * 60000 / 250), 4000, '#5eb4ff'));
+bodies.push(new Body(500, 0, 0, Math.sqrt(G * 60000 / 500), 8000, '#ff9a5e'));
+
+// ---------- Главный цикл ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.03, (now - last) / 1000) * timeScale;
+  last = now;
+  if (!paused && dt > 0) step(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
 </body>
 </html>
